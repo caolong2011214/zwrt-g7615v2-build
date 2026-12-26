@@ -1,0 +1,160 @@
+name: Build ZWRT Firmware
+# ZTE ZXHN G7615V2 固件自动编译（精简版）
+# 仓库结构：本仓库只放 config / workflow / patches，源码取自上游 fxfall/ZWRT@next
+# 触发：Actions 页 -> Build ZWRT Firmware -> Run workflow
+# 首次编译约 45~90 分钟（建 ccache 缓存），后续重编约 15~25 分钟
+on:
+  workflow_dispatch:
+    inputs:
+      config_file:
+        description: "配置文件路径"
+        required: true
+        default: "configs/g7615v2.config"
+  # 如需每周日自动同步上游最新代码并发版，取消下面两行注释：
+  # schedule:
+  #   - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    env:
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+      # Go 模块多源兜底，避免 CI 到 proxy.golang.org 抖动导致下载失败
+      GOPROXY: https://proxy.golang.org,https://goproxy.cn,direct
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          MS_LISTS=$(grep -rl 'packages\.microsoft\.com' /etc/apt/sources.list.d/ 2>/dev/null || true)
+          if [ -n "$MS_LISTS" ]; then sudo rm -f $MS_LISTS; echo "removed: $MS_LISTS"; fi
+          sudo apt-get update -y || { sleep 10; sudo apt-get update -y; }
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      - name: Clone fxfall/ZWRT (next)
+        id: zwrt
+        run: |
+          git clone --depth=1 -b next https://github.com/fxfall/ZWRT.git zwrt
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${DATE}-${SHA}-r${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Apply local patches (fttrd / kernel)
+        working-directory: zwrt
+        run: |
+          shopt -s nullglob
+          patches=(../patches/fttrd/*.patch ../patches/kernel/*.patch)
+          if [ ${#patches[@]} -gt 0 ]; then
+            for p in "${patches[@]}"; do
+              name=$(basename "$p")
+              if git apply --check "$p"; then
+                git apply "$p"
+                echo "applied: ${name}"
+              else
+                echo "::error::${name} does not apply on this ZWRT next snapshot"
+                exit 1
+              fi
+            done
+          else
+            echo "no local patches, building upstream next baseline"
+          fi
+
+      - name: Restore ccache & dl cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-
+
+      - name: Purge Go module cache (poisoned-cache guard)
+        run: |
+          # 清掉可能半残的 go-mod-cache，模块按 GOPROXY 重新下载；dl/ 里的 buildroot 源码 tarball 有哈希校验，保持复用
+          rm -rf zwrt/dl/go-mod-cache
+          echo "go-mod-cache purged; dl/ entries remain: $(ls zwrt/dl | wc -l)"
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply .config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/g7615v2.config' }}
+        run: |
+          cp "${CONFIG_FILE}" zwrt/.config
+          printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          cd zwrt
+          rm -rf tmp
+          make defconfig || true
+          echo '===== selection state ====='
+          missing=0
+          for opt in CONFIG_TARGET_zte_zx279133_DEVICE_zte_g7615v2 CONFIG_TARGET_ROOTFS_INITRAMFS CONFIG_CCACHE CONFIG_PACKAGE_luci-app-fwupdate CONFIG_PACKAGE_zte-fttrd CONFIG_PACKAGE_luci-app-zte-fttr CONFIG_PACKAGE_zte-miniolt; do
+            if grep -q "^${opt}=y$" .config; then
+              echo "OK      ${opt}"
+            else
+              echo "::error::${opt} NOT active after defconfig"
+              missing=1
+            fi
+          done
+          exit ${missing}
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j$(nproc)
+          find dl -size -1024c -exec rm -f {} \;
+
+      - name: Build firmware
+        working-directory: zwrt
+        run: |
+          CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          make -j$(nproc) || make -j1 V=s
+          echo "===== ccache 命中率统计 ====="
+          CCACHE_DIR="$PWD/.ccache" ccache -s || true
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p release
+          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f -exec cp -v {} release/ \;
+          ls -lh release/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - Source: `fxfall/ZWRT@next` (`${{ steps.zwrt.outputs.sha }}`)
+            - Config: `${{ inputs.config_file || 'configs/g7615v2.config' }}`
+            - Tag: `${{ steps.zwrt.outputs.tag }}`
+            - Target: ZTE ZXHN G7615V2 (ZX279133, 10G XG-PON + MT7916 Wi-Fi 6)
+            - 精简版：ZWRT 原生 PON/FTTR/Wi-Fi 组件，无第三方插件
+            - 产物: `*-initramfs.itb`(内存引导/首刷/救砖) + `*-squashfs-sysupgrade.bin`(正式固件)
+          files: release/*
